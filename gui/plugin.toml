@@ -1,0 +1,7 @@
+id = "opencode-math-zh"
+name = "中文数学公式 · Math ZH"
+version = "0.1.0"
+description = "Render Chinese display equations in chat using offline KaTeX."
+contract = "1.22"
+entry = "init.js"
+capabilities = ["embeds"]

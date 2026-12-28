@@ -1,0 +1,21 @@
+{
+  "name": "opencode-math-zh",
+  "version": "0.1.0",
+  "description": "Offline Chinese LaTeX rendering for OpenCode Desktop chat",
+  "license": "MIT",
+  "author": "aizhixinghui <aizhixinghui@163.com>",
+  "repository": "github:aizhixinghui/opencode-math-zh",
+  "keywords": ["opencode", "opencode-plugin", "katex", "latex", "chinese", "cjk"],
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": ["gui", "docs", "THIRD_PARTY_NOTICES.md"],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:desktop": "node scripts/desktop.mjs"
+  },
+  "devDependencies": {
+    "katex": "0.19.4"
+  }
+}
