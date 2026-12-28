@@ -11,7 +11,7 @@ function formula(language, code) {
   }
   if (!tex || tex.length > 8192) return null
   if (language === 'math-zh') return tex
-  if (language !== 'math' && language !== 'latex') return null
+  if (language !== 'math' && language !== 'latex' && language !== 'tex') return null
   if (/\\(?:documentclass|usepackage|begin\{document\})/.test(tex)) return null
   return cjk.test(tex) ? tex : null
 }
