@@ -100,3 +100,43 @@ test('failed embeds preserve source and can be retried', async () => {
   await failure[1][0].onPress()
   assert.equal(h.details()[0].embed, 'id-1')
 })
+
+test('timed-out embeds fall back to source and close late ids', async () => {
+  const jobs = [], timers = [], closed = []
+  let spec, resolveCreate, fires = 0
+  const signal = () => ({ Connect() {} })
+  const embeds = {
+    Available: () => true, State: () => ({ status: 'ready' }),
+    CreateAsync: () => new Promise(r => { resolveCreate = r }),
+    Close: id => closed.push(id),
+  }
+  const services = {
+    Dialog: { IsOpen: () => false, Open() {}, Close() {} },
+    Embeds: embeds, System: { Now: () => 10, CopyText() {} }, Toast: { Show() {} },
+    Sessions: { RoutedChanged: signal() }, Theme: { Changed: signal(), Resolve: () => '#111111ff' },
+  }
+  const ctx = {
+    GetService: n => services[n], CreateSignal: () => ({ Fire: () => fires++, Version: () => fires }),
+    Disposing: signal(), AddCodeBlock: s => { spec = s }, AddDialog() {},
+  }
+  const ui = {
+    text: text => ({ text }), embed: props => props, button: props => props,
+    col: (_, c) => c, row: (_, c) => c,
+  }
+  setup(ctx, ui, {
+    defer: fn => jobs.push(fn),
+    delay: (_, fn) => { timers.push(fn); return timers.length },
+    cancel() {},
+  })
+  const render = () => spec.render({ dark: false, Handler: f => f, Memo: (_, __, b) => b() },
+    { code: sequence, language: 'math', sessionId: 'a' })
+  assert.equal(render()[0].text, '正在排版…')
+  const pending = jobs.shift()()
+  timers.shift()()
+  await pending
+  assert.equal(fires, 1)
+  assert.equal(render()[1][0].text, '重试')
+  resolveCreate('late-id')
+  await Promise.resolve()
+  assert.deepEqual(closed, ['late-id'])
+})

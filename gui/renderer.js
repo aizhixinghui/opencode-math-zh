@@ -17,15 +17,40 @@ function setup(ctx, ui, task) {
   let disposed = false
 
   function retire(entry) {
+    if (entry.closed) return
     entry.closed = true
-    entries.splice(entries.indexOf(entry), 1)
+    const index = entries.indexOf(entry)
+    if (index >= 0) entries.splice(index, 1)
     if (entry.id) task.defer(() => embeds.Close(entry.id))
   }
 
   function create(tex, dark, h) {
-    return embeds.CreateAsync({
+    const req = embeds.CreateAsync({
       html: page(tex, dark, theme.Resolve('text-strong')),
       width: 660, height: h, backgroundColor: 'surface-1',
+    })
+    if (!task.delay || !task.cancel) return req
+    return new Promise((resolve, reject) => {
+      let done = false
+      const timer = task.delay(8, () => {
+        if (done) return
+        done = true
+        reject(Error('timeout'))
+      })
+      req.then(id => {
+        if (done) {
+          if (id) embeds.Close(id)
+          return
+        }
+        done = true
+        task.cancel(timer)
+        resolve(id)
+      }, err => {
+        if (done) return
+        done = true
+        task.cancel(timer)
+        reject(err)
+      })
     })
   }
 
@@ -113,10 +138,25 @@ function setup(ctx, ui, task) {
   ctx.GetService('Sessions').RoutedChanged.Connect(session => {
     if (dialog.IsOpen('details')) dialog.Close()
     releaseDialog()
+    let retired = false
     for (const item of entries.slice()) {
-      if (!session || item.session !== session.id) retire(item)
+      if (!session || (item.session && item.session !== session.id)) {
+        retire(item)
+        retired = true
+      }
     }
+    if (retired) changed.Fire()
   })
+  if (embeds.Changed) {
+    embeds.Changed.Connect(id => {
+      const item = entries.find(e => e.id === id)
+      if (!item) return
+      if (['error', 'unavailable', 'closed'].includes(embeds.State(id).status)) {
+        item.error = true
+        changed.Fire()
+      }
+    })
+  }
   theme.Changed.Connect(() => {
     for (const item of entries.slice()) retire(item)
     changed.Fire()
@@ -138,25 +178,28 @@ function setup(ctx, ui, task) {
       const dark = view.dark
       const version = changed.Version()
       const entry = get(tex, props.sessionId, dark)
-      if (entry && !entry.id && !entry.error) {
-        return ui.row({ w: 'full', h: entry.height, align: 'center', justify: 'center' }, [
-          ui.text('正在排版…', { color: 'text-weak', size: 12 }),
-        ])
-      }
-      const failed = entry && (entry.error || ['error', 'unavailable', 'closed'].includes(embeds.State(entry.id).status))
-      const show = entry && !failed
+      const pending = Boolean(entry && !entry.id && !entry.error)
+      const failed = Boolean(entry && !pending && (entry.error || ['error', 'unavailable', 'closed'].includes(embeds.State(entry.id).status)))
+      const show = Boolean(entry && !pending && !failed)
       const source = '$$\n' + tex + '\n$$'
-      return view.Memo('equation', `${version}:${dark}:${entry && entry.id}:${show}:${tex}`, () => ui.col({ w: 'full' }, [
-        show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: tex })
-          : ui.text(source, { mono: true, selectable: true, wrap: true }),
-        ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
-          ui.button({ key: 'source', text: failed ? '重试' : show ? '源码' : '预览', size: 'small', variant: 'ghost-muted',
-            onPress: view.Handler(() => show ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
-          ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
-            help: '复制带 $$ 的 LaTeX，可直接粘贴到 Obsidian',
-            onPress: view.Handler(() => copy(source)) }),
-        ]),
-      ]))
+      return view.Memo('equation', `${version}:${dark}:${pending}:${entry && entry.id}:${show}:${tex}`, () => {
+        if (pending) {
+          return ui.row({ w: 'full', h: entry.height, align: 'center', justify: 'center' }, [
+            ui.text('正在排版…', { color: 'text-weak', size: 12 }),
+          ])
+        }
+        return ui.col({ w: 'full' }, [
+          show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: tex })
+            : ui.text(source, { mono: true, selectable: true, wrap: true }),
+          ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
+            ui.button({ key: 'source', text: failed ? '重试' : show ? '源码' : '预览', size: 'small', variant: 'ghost-muted',
+              onPress: view.Handler(() => show ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
+            ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
+              help: '复制带 $$ 的 LaTeX，可直接粘贴到 Obsidian',
+              onPress: view.Handler(() => copy(source)) }),
+          ]),
+        ])
+      })
     },
   })
 }
