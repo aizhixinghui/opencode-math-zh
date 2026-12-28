@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { formula, height } from '../gui/formula.js'
+import { formula, height, inlineFormulas } from '../gui/formula.js'
 import { page } from '../gui/page.js'
 import assets from '../gui/katex-assets.js'
 import { tangent, sequence, pure } from './examples.mjs'
@@ -39,6 +39,23 @@ test('offline bundle renders both examples using CJK fallback fonts', () => {
   assert.equal(assets.css.match(/data:font\/woff2/g).length, 20)
 })
 
+test('recovers inline Chinese TeX and bare boxed conclusions from older replies', () => {
+  assert.deepEqual(inlineFormulas(String.raw`已知 \(\text{斜率}=k\)，所以 $\text{截距}=b$，另有 $x=2$。`),
+    [String.raw`\text{斜率}=k`, String.raw`\text{截距}=b`])
+  assert.deepEqual(inlineFormulas(`结论：${sequence}。\n${sequence}`), [sequence])
+  assert.deepEqual(inlineFormulas(`结论：\\[${sequence}\\] 和 $$${tangent}$$。`), [sequence, tangent])
+  assert.deepEqual(inlineFormulas(String.raw`\$100 以及 $\text{价格}\,\$8$`), [String.raw`\text{价格}\,\$8`])
+})
+
+test('does not repeat display blocks, code samples, or incomplete TeX in a footer', () => {
+  const msg = [`\\[\n${sequence}\n\\]`, `$$${sequence}$$`, `$$\n${tangent}\n$$`, `\\[${tangent}\\]`,
+    '```latex\n' + sequence + '\n```', '~~~text\n$中文$\n~~~', '行内代码 `$中文$` 与 ``\\(中文\\)``',
+    '    $跳过$', '不完整 \\boxed{\\text{中文}', '中文正文 $abc'].join('\n\n')
+  assert.deepEqual(inlineFormulas(msg), [])
+  assert.deepEqual(inlineFormulas(['$a$', '文字', ''].join('\n')), [])
+  assert.equal(inlineFormulas(Array.from({length: 40}, (_, i) => `$中文${i}$`).join(' ')).length, 24)
+})
+
 test('equations are escaped text, with no remote scripts or fonts', () => {
   const fake = '</pre><script>console.log("中文")</script> & <tag>'
   const html = page(fake, true, '#abcdef; color:red')
@@ -50,6 +67,9 @@ test('equations are escaped text, with no remote scripts or fonts', () => {
   assert.ok(html.includes('trust: false'))
   assert.equal(html.match(/<script>/g).length, 2)
   assert.ok(!html.includes('<script src='))
+  const group = page([sequence, fake], false)
+  assert.equal(group.match(/<pre>/g).length, 2)
+  assert.equal(group.includes(fake), false)
 })
 
 test('published UI entry and manifest stay in sync', () => {

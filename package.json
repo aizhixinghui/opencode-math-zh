@@ -1,6 +1,6 @@
 {
   "name": "opencode-math-zh",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Offline Chinese LaTeX rendering for OpenCode Desktop chat",
   "license": "MIT",
   "author": "aizhixinghui <aizhixinghui@163.com>",

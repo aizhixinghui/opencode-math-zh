@@ -1,4 +1,4 @@
-const { formula, height } = require('./formula.js')
+const { formula, height, inlineFormulas } = require('./formula.js')
 const { page } = require('./page.js')
 
 // Each surface owns a private browser context. Limit memory use without
@@ -6,15 +6,41 @@ const { page } = require('./page.js')
 const MAX_LIVE = 10
 const RECENT_MS = 2000
 
+function dimensions(tex) {
+  return Array.isArray(tex) ? Math.max(...tex.map(height)) : height(tex)
+}
+
+function sourceText(tex) {
+  if (Array.isArray(tex)) return tex.map(t => '\\(' + t + '\\)').join('\n')
+  return '$$\n' + tex + '\n$$'
+}
+
 function setup(ctx, ui, task) {
   const embeds = ctx.GetService('Embeds')
   const system = ctx.GetService('System')
   const toast = ctx.GetService('Toast')
   const theme = ctx.GetService('Theme')
   const dialog = ctx.GetService('Dialog')
+  const timeline = ctx.GetService('Timeline')
   const changed = ctx.CreateSignal()
   const entries = []
   let disposed = false
+  let blocks, footer, refreshQueued = false
+  let turns, turnSession
+
+  // A completed history row can keep its first render across many window
+  // repaints. Request a new render from the contribution as well as the window.
+  function refresh() {
+    if (disposed || refreshQueued) return
+    refreshQueued = true
+    task.defer(() => {
+      refreshQueued = false
+      if (disposed) return
+      changed.Fire()
+      if (blocks) blocks.Refresh()
+      if (footer) footer.Refresh()
+    })
+  }
 
   function retire(entry) {
     if (entry.closed) return
@@ -56,7 +82,8 @@ function setup(ctx, ui, task) {
 
   function get(tex, session, dark) {
     const now = system.Now()
-    const hit = entries.find(e => e.tex === tex && e.session === session && e.dark === dark)
+    const key = Array.isArray(tex) ? JSON.stringify(tex) : tex
+    const hit = entries.find(e => e.key === key && e.session === session && e.dark === dark)
     if (hit) {
       hit.last = now
       return hit
@@ -66,7 +93,7 @@ function setup(ctx, ui, task) {
       if (now - oldest.last < RECENT_MS) return null
       retire(oldest)
     }
-    const entry = { tex, session, dark, last: now, height: height(tex) }
+    const entry = { key, session, dark, last: now, height: dimensions(tex) }
     entries.push(entry)
     task.defer(async () => {
       if (disposed || entry.closed) return
@@ -81,7 +108,7 @@ function setup(ctx, ui, task) {
       } catch {
         entry.error = true
       }
-      if (!disposed && !entry.closed) changed.Fire()
+      if (!entry.closed) refresh()
     })
     return entry
   }
@@ -104,7 +131,7 @@ function setup(ctx, ui, task) {
     releaseDialog()
     const current = generation
     try {
-      const id = await create(tex, dark, height(tex))
+      const id = await create(tex, dark, dimensions(tex))
       if (!id) throw Error('No preview')
       if (disposed || current !== generation) return embeds.Close(id)
       extra = id
@@ -120,9 +147,9 @@ function setup(ctx, ui, task) {
     id: 'details', title: 'LaTeX 公式', onDismiss: releaseDialog,
     render(view, { data }) {
       if (!data) return null
-      const source = '$$\n' + data.tex + '\n$$'
+      const source = sourceText(data.tex)
       return ui.col({ w: 'full', pad: 16, gap: 14 }, [
-        data.id ? ui.embed({ embed: data.id, w: 'full', h: height(data.tex), label: data.tex })
+        data.id ? ui.embed({ embed: data.id, w: 'full', h: dimensions(data.tex), label: source })
           : ui.text(source, { mono: true, wrap: true, selectable: true }),
         ui.row({ w: 'full', justify: 'end', gap: 8 }, [
           ui.button({ text: '关闭', variant: 'ghost', onPress: view.Handler(() => {
@@ -136,30 +163,36 @@ function setup(ctx, ui, task) {
   })
 
   ctx.GetService('Sessions').RoutedChanged.Connect(session => {
+    turns = undefined
     if (dialog.IsOpen('details')) dialog.Close()
     releaseDialog()
-    let retired = false
     for (const item of entries.slice()) {
       if (!session || (item.session && item.session !== session.id)) {
         retire(item)
-        retired = true
       }
     }
-    if (retired) changed.Fire()
+    refresh()
   })
   if (embeds.Changed) {
     embeds.Changed.Connect(id => {
       const item = entries.find(e => e.id === id)
       if (!item) return
-      if (['error', 'unavailable', 'closed'].includes(embeds.State(id).status)) {
+      if (!item.error && ['error', 'unavailable', 'closed'].includes(embeds.State(id).status)) {
         item.error = true
-        changed.Fire()
+        refresh()
       }
     })
   }
-  theme.Changed.Connect(() => {
+  function rebuild() {
+    turns = undefined
     for (const item of entries.slice()) retire(item)
-    changed.Fire()
+    refresh()
+  }
+  theme.Changed.Connect(rebuild)
+  ctx.AddCommand({
+    id: 'refresh', title: '重新排版中文公式', section: 'session', requiresSession: true,
+    slash: { name: 'math-refresh' }, keywords: 'math zh latex',
+    run: rebuild,
   })
   ctx.Disposing.Connect(() => {
     disposed = true
@@ -168,38 +201,57 @@ function setup(ctx, ui, task) {
     entries.length = 0
   })
 
-  ctx.AddCodeBlock({
-    id: 'formula',
+  function renderMath(view, session, tex) {
+    const dark = view.dark
+    const entry = get(tex, session, dark)
+    const failed = entry && (entry.error || (entry.id && ['error', 'unavailable', 'closed'].includes(embeds.State(entry.id).status)))
+    const show = entry && entry.id && !failed
+    const inline = Array.isArray(tex)
+    const source = sourceText(tex)
+    const version = `${changed.Version()}:${dark}:${entry && entry.id}:${failed}:${source}`
+    return view.Memo('equation', version, () => ui.col({ w: 'full' }, [
+      ...(inline ? [ui.text('公式预览', { color: 'text-weak', size: 12 })] : []),
+      show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: inline ? source : tex })
+        : ui.text(source, { mono: true, selectable: true, wrap: true }),
+      ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
+        ui.button({ key: 'source', text: failed ? '重试' : show ? '源码' : '预览', size: 'small', variant: 'ghost-muted',
+          onPress: view.Handler(() => show ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
+        ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
+          help: '复制 LaTeX 公式', onPress: view.Handler(() => copy(source)) }),
+      ]),
+    ]))
+  }
+
+  blocks = ctx.AddCodeBlock({
+    id: 'equations',
     languages: ['math', 'latex', 'math-zh'],
     render(view, props) {
       if (disposed || props.streaming) return null
       const tex = formula(props.language, props.code)
       if (!tex || !embeds.Available()) return null
-      const dark = view.dark
-      const version = changed.Version()
-      const entry = get(tex, props.sessionId, dark)
-      const pending = Boolean(entry && !entry.id && !entry.error)
-      const failed = Boolean(entry && !pending && (entry.error || ['error', 'unavailable', 'closed'].includes(embeds.State(entry.id).status)))
-      const show = Boolean(entry && !pending && !failed)
-      const source = '$$\n' + tex + '\n$$'
-      return view.Memo('equation', `${version}:${dark}:${pending}:${entry && entry.id}:${show}:${tex}`, () => {
-        if (pending) {
-          return ui.row({ w: 'full', h: entry.height, align: 'center', justify: 'center' }, [
-            ui.text('正在排版…', { color: 'text-weak', size: 12 }),
-          ])
+      return renderMath(view, props.sessionId, tex)
+    },
+  })
+
+  // Inline spans are drawn as one native paragraph. The message footer is
+  // the nearest supported slot to render them without changing chat history.
+  timeline.Changed.Connect(() => { turns = undefined })
+  footer = ctx.AddSlot({
+    id: 'inline', at: 'session.message.footer',
+    render(view, props) {
+      if (disposed || !props.completed || !embeds.Available()) return null
+      if (!turns || turnSession !== props.sessionId) {
+        turns = new Map()
+        turnSession = props.sessionId
+        for (const turn of timeline.Turns(turnSession)) {
+          if (turn.role === 'assistant') turns.set(turn.messageId, { text: turn.text })
         }
-        return ui.col({ w: 'full' }, [
-          show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: tex })
-            : ui.text(source, { mono: true, selectable: true, wrap: true }),
-          ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
-            ui.button({ key: 'source', text: failed ? '重试' : show ? '源码' : '预览', size: 'small', variant: 'ghost-muted',
-              onPress: view.Handler(() => show ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
-            ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
-              help: '复制带 $$ 的 LaTeX，可直接粘贴到 Obsidian',
-              onPress: view.Handler(() => copy(source)) }),
-          ]),
-        ])
-      })
+      }
+      const turn = turns.get(props.messageId)
+      if (!turn) return null
+      if (!turn.items) turn.items = inlineFormulas(turn.text)
+      if (!turn.items.length) return null
+      return renderMath(view, props.sessionId, turn.items)
     },
   })
 }

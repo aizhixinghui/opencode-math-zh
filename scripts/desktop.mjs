@@ -13,6 +13,17 @@ console.log(`Desktop test output: ${out}`)
 const file = resolve(out, 'fixture.json')
 const data = JSON.parse(readFileSync(resolve(contents, 'Resources/fixture.json'), 'utf8'))
 const id = data.open
+const history = data.tabs.find(tab => tab !== id && data.messages[tab]?.[1]?.finish === 'stop')
+const [oldQuestion, oldAnswer] = data.messages[history]
+const historyName = '历史消息测试'
+const inline = String.raw`\text{斜率}=k`
+const plain = String.raw`\text{截距}=b`
+oldQuestion.text = '请写出数列结论。'
+oldAnswer.content = [{type: 'text', text: [
+  '### 历史结论', `\\[\n${sequence}\n\\]`, `又有 \\(${inline}\\) 和 $${plain}$。`,
+].join('\n\n')}]
+data.messages[history] = [oldQuestion, oldAnswer]
+data.sessions.find(s => s.id === history).title = historyName
 const [question, answer] = data.messages[id]
 assert.equal(question.type, 'user')
 assert.equal(answer.type, 'assistant')
@@ -25,7 +36,7 @@ answer.content = [{ type: 'text', text: [
 ].join('\n\n') }]
 data.sessions.find(s => s.id === id).title = '中文数学公式'
 data.messages[id] = [question, answer]
-data.tabs = [id]
+data.tabs = [history, id]
 data.running = []
 data.stream.events = []
 data.requests = Array.isArray(data.requests) ? [] : {}
@@ -36,7 +47,7 @@ async function run() {
   const child = spawn(resolve(contents, 'MacOS/OpenCode'), [
     '--fixture', file, '--plugin-dir', resolve('gui'), '--inspect-socket', 'stdin',
     '--inspect-background', '--theme', 'light',
-  ], { cwd: out, stdio: ['pipe', 'pipe', 'pipe'], timeout: 45000 })
+  ], { cwd: out, stdio: ['pipe', 'pipe', 'pipe'], timeout: 75000 })
   child.stderr.on('data', msg => {
     if (/math-zh|plugin error/i.test(msg)) console.error(String(msg).slice(-500))
   })
@@ -55,6 +66,25 @@ async function run() {
     assert.equal(response.id, id)
     if (response.error) throw Error(`${method}: ${response.error.message}`)
     return response.result
+  }
+  async function select(title, heading) {
+    const { tree } = await rpc('tree')
+    const tab = tree.elements.find(e => e.role === 'tab' && e.label === title)
+    assert.ok(tab, `Missing session tab ${title}`)
+    const [x, y, w, h] = tab.rect
+    const click = await rpc('input', { type: 'click', x: x + w / 2, y: y + h / 2 })
+    await rpc('wait', { text: heading, timeout: 6 })
+    await rpc('wait', { frame: click.frame + 13, timeout: 10 })
+  }
+  async function checkHistory(stage) {
+    await select(historyName, '历史结论')
+    const { tree } = await rpc('tree')
+    assert.ok(!tree.elements.some(e => e.text?.includes('正在排版')))
+    assert.ok(tree.elements.some(e => e.text === '公式预览'))
+    const pages = tree.elements.filter(e => e.key?.startsWith('plugin-embed-wrap-'))
+    assert.deepEqual(pages.map(p => p.label), [sequence, `\\(${inline}\\)\n\\(${plain}\\)`])
+    await rpc('snap', { path: resolve(out, stage + '.png') })
+    console.log(`Verified ${stage} display math and inline previews`)
   }
   async function check(scheme) {
     const appearance = await rpc('window.appearance', { scheme })
@@ -84,8 +114,12 @@ async function run() {
     console.log(`Verified ${scheme} embeds and source dialog. Check glyphs in ${path}`)
   }
   try {
+    await select('中文数学公式', '公切线的求法')
     await check('light')
+    await checkHistory('history')
+    await select('中文数学公式', '公切线的求法')
     await check('dark')
+    await checkHistory('history-return')
   } catch (error) {
     await rpc('snap', { path: resolve(out, 'failure.png') }).catch(() => {})
     throw error
