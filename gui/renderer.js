@@ -2,12 +2,33 @@ const { formula, height, inlineFormulas, displays } = require('./formula.js')
 const { page } = require('./page.js')
 const { diagram, parseDiagram } = require('./diagram.js')
 
-// Render formulas in short-lived offscreen embeds, capture them to GPU images
-// after KaTeX fonts finish loading, and immediately close the embed so the chat
-// timeline renders plain ui.image nodes (never trapping scroll/wheel events).
+// Allocate a GPU surface synchronously on the first frame so completed chat
+// rows (whose first UiNode tree is cached by Desktop 2.6.7) update in place
+// as soon as the offscreen embed finishes rendering KaTeX + WOFF2 fonts.
 const MAX_CACHE = 64
 const MAX_CONCURRENT = 2
 const RECENT_MS = 2000
+const RENDER_WIDTH = 660
+const RENDER_DPR = 2
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+function decodeBase64(b64) {
+  const s = b64.replace(/[^A-Za-z0-9+/=]/g, '')
+  if (!s || s.length % 4 !== 0) return null
+  const pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0
+  const out = new Uint8Array((s.length * 3) / 4 - pad)
+  let o = 0
+  for (let i = 0; i < s.length; i += 4) {
+    const a = B64.indexOf(s[i])
+    const b = B64.indexOf(s[i + 1])
+    const c = B64.indexOf(s[i + 2])
+    const d = B64.indexOf(s[i + 3])
+    out[o++] = (a << 2) | (b >> 4)
+    if (o < out.length) out[o++] = ((b & 15) << 4) | (c >> 2)
+    if (o < out.length) out[o++] = ((c & 3) << 6) | d
+  }
+  return out
+}
 
 function dimensions(tex) {
   return Array.isArray(tex) ? Math.max(...tex.map(height)) : height(tex)
@@ -30,10 +51,22 @@ function setup(ctx, ui, task) {
   const entries = []
   const queue = []
   const drawn = new Set()
+  const pngMessages = new Map()
   let active = 0
   let disposed = false
   let blocks, footer, refreshQueued = false
   let turns, turnSession
+
+  if (embeds.Message) {
+    embeds.Message.Connect((embedId, payload) => {
+      if (!payload || typeof payload !== 'object') return
+      if (payload.type === 'math-png' && typeof payload.b64 === 'string') {
+        pngMessages.set(embedId, { ok: true, b64: payload.b64 })
+      } else if (payload.type === 'math-err') {
+        pngMessages.set(embedId, { ok: false, error: payload.error || 'error' })
+      }
+    })
+  }
 
   function refresh() {
     if (disposed || refreshQueued) return
@@ -77,6 +110,19 @@ function setup(ctx, ui, task) {
     return task.wait ? task.wait(seconds) : Promise.resolve()
   }
 
+  function releaseEntryImages(entry) {
+    if (entry.image) {
+      const img = entry.image
+      entry.image = undefined
+      task.defer(() => images.Release(img))
+    }
+    if (entry.surface) {
+      const surf = entry.surface
+      entry.surface = undefined
+      task.defer(() => images.Release(surf))
+    }
+  }
+
   function retire(entry) {
     if (entry.closed) return
     entry.closed = true
@@ -84,11 +130,7 @@ function setup(ctx, ui, task) {
     if (index >= 0) entries.splice(index, 1)
     const qIndex = queue.indexOf(entry)
     if (qIndex >= 0) queue.splice(qIndex, 1)
-    if (entry.image) {
-      const img = entry.image
-      entry.image = undefined
-      task.defer(() => images.Release(img))
-    }
+    releaseEntryImages(entry)
   }
 
   async function waitReady(id) {
@@ -113,22 +155,52 @@ function setup(ctx, ui, task) {
           6
         )
       } catch {
-        // Even if EvalAsync is restricted, wait briefly for fonts & paint before capture.
         await sleep(0.2)
       }
     }
-    // Allow Chromium compositor to commit the final frame with loaded WOFF2 glyphs.
     await sleep(0.08)
   }
 
-  async function captureFormula(tex, dark, h) {
+  async function waitForPng(id) {
+    const deadline = system.Now() + 6000
+    while (!disposed) {
+      const msg = pngMessages.get(id)
+      if (msg) {
+        pngMessages.delete(id)
+        if (msg.ok && msg.b64) return msg.b64
+        return ''
+      }
+      const st = embeds.State(id)
+      if (!st || st.status === 'error' || st.status === 'unavailable' || st.status === 'closed') {
+        throw Error(st && st.error ? st.error : 'embed failed')
+      }
+      if (st.status === 'ready' && !st.loading && embeds.EvalAsync) {
+        try {
+          const val = await withTimeout(
+            embeds.EvalAsync(id, 'window.__mathResult || (window.__mathError ? "ERR:" + window.__mathError : "")'),
+            2
+          )
+          if (typeof val === 'string' && val.length > 0) {
+            return val.startsWith('ERR:') ? '' : val
+          }
+        } catch {
+          // Keep polling until deadline.
+        }
+      }
+      if (system.Now() >= deadline) return ''
+      await sleep(0.05)
+    }
+    return ''
+  }
+
+  async function renderFormula(entry) {
     const fg = theme.Resolve('text-strong')
     const bg = theme.Resolve('bg-base')
     const id = await withTimeout(
       embeds.CreateAsync({
-        html: page(tex, dark, fg, bg),
-        width: 660,
-        height: h,
+        html: page(entry.tex, entry.dark, fg, bg, RENDER_WIDTH, entry.height, RENDER_DPR),
+        width: RENDER_WIDTH,
+        height: entry.height,
         backgroundColor: 'bg-base',
       }),
       10,
@@ -136,16 +208,48 @@ function setup(ctx, ui, task) {
     )
     if (!id) throw Error('no embed')
     try {
-      await waitReady(id)
-      if (disposed) return null
+      // Preferred path: receive 2x PNG bytes via postMessage or sync EvalAsync polling
+      // and upload directly into the pre-allocated GPU surface so cached rows update in place.
+      if (entry.surface && images.UpdateEncodedAsync) {
+        try {
+          const b64 = await waitForPng(id)
+          if (!disposed && !entry.closed && typeof b64 === 'string' && b64.length > 0) {
+            const bytes = decodeBase64(b64)
+            let ok = false
+            if (bytes && bytes.length > 0) {
+              ok = await withTimeout(images.UpdateEncodedAsync(entry.surface, bytes), 5)
+            }
+            if (!ok && !disposed && !entry.closed) {
+              ok = await withTimeout(images.UpdateEncodedAsync(entry.surface, b64), 5)
+            }
+            if (ok) {
+              entry.ready = true
+              return true
+            }
+          }
+        } catch {
+          // Fall through to CaptureAsync below.
+        }
+      } else {
+        await waitReady(id)
+      }
+
+      if (disposed || entry.closed) return false
       const imageId = await withTimeout(
         embeds.CaptureAsync(id),
         5,
         lateImg => images.Release(lateImg)
       )
       if (!imageId) throw Error('capture failed')
-      return imageId
+      if (disposed || entry.closed) {
+        images.Release(imageId)
+        return false
+      }
+      entry.image = imageId
+      entry.ready = true
+      return true
     } finally {
+      pngMessages.delete(id)
       embeds.Close(id)
     }
   }
@@ -158,13 +262,8 @@ function setup(ctx, ui, task) {
       active++
       spawn(async () => {
         try {
-          const imageId = await captureFormula(entry.tex, entry.dark, entry.height)
-          if (disposed || entry.closed) {
-            if (imageId) images.Release(imageId)
-            return
-          }
-          if (imageId) entry.image = imageId
-          else entry.error = true
+          const ok = await renderFormula(entry)
+          if (!ok && !disposed && !entry.closed) entry.error = true
         } catch {
           if (!disposed && !entry.closed) entry.error = true
         } finally {
@@ -189,7 +288,11 @@ function setup(ctx, ui, task) {
       if (now - oldest.last < RECENT_MS) return null
       retire(oldest)
     }
-    const entry = { key, tex, dark, last: now, height: dimensions(tex) }
+    const h = dimensions(tex)
+    const surface = images.CreateSurface && images.UpdateEncodedAsync
+      ? images.CreateSurface(RENDER_WIDTH * RENDER_DPR, h * RENDER_DPR)
+      : null
+    const entry = { key, tex, dark, last: now, height: h, surface: surface || undefined }
     entries.push(entry)
     queue.push(entry)
     task.defer(pump)
@@ -248,6 +351,7 @@ function setup(ctx, ui, task) {
     for (const item of entries) {
       item.closed = true
       if (item.image) images.Release(item.image)
+      if (item.surface) images.Release(item.surface)
     }
     entries.length = 0
   })
@@ -255,10 +359,11 @@ function setup(ctx, ui, task) {
   function renderMath(view, tex, slot = 'equation') {
     const dark = view.dark
     const entry = get(tex, dark)
-    const imgState = entry && entry.image ? images.State(entry.image) : null
+    const activeImage = entry ? (entry.image || entry.surface) : null
+    const imgState = activeImage ? images.State(activeImage) : null
     const imgStatus = imgState ? imgState.status : ''
     const failed = Boolean(entry && (entry.error || imgStatus === 'failed'))
-    const show = Boolean(entry && entry.image && !failed)
+    const show = Boolean(activeImage && !failed)
     const inline = Array.isArray(tex)
     const source = sourceText(tex)
     const quick = !show && !inline && parseDiagram(tex)
@@ -266,11 +371,11 @@ function setup(ctx, ui, task) {
       if (drawn.size < 256) drawn.add(tex)
       refresh()
     }
-    const version = `${changed.Version()}:${dark}:${entry && entry.image}:${imgStatus}:${failed}:${source}`
+    const version = `${changed.Version()}:${dark}:${activeImage}:${Boolean(entry && entry.ready)}:${imgStatus}:${failed}:${source}`
     return view.Memo(slot, version, () => {
       const body = show
         ? ui.image({
-            image: entry.image,
+            image: activeImage,
             w: 'full',
             h: entry.height,
             fit: 'contain',

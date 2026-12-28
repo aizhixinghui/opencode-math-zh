@@ -201,3 +201,20 @@ test('long historical replies get automatic display math when AddCodeBlock never
   h.render(complex)
   assert.equal(h.renderFooter(), null)
 })
+
+test('allocates GPU surface synchronously on first frame and updates in place via UpdateEncodedAsync', async () => {
+  const h = host()
+  const updated = []
+  let surfCount = 0
+  h.images.CreateSurface = () => `surf-${++surfCount}`
+  h.images.UpdateEncodedAsync = async (id, bytes) => { updated.push({ id, len: bytes.length }); return true }
+  h.embeds.EvalAsync = async (_, code) => (code.includes('__mathResult') ? 'iVBORw0KGgo=' : true)
+  const first = h.render(complex)
+  assert.equal(first[0].image, 'surf-1')
+  assert.equal(h.created.length, 0)
+  await h.flush()
+  assert.deepEqual(updated, [{ id: 'surf-1', len: 8 }])
+  assert.deepEqual(h.closed, ['id-1'])
+  h.events.dispose()
+  assert.deepEqual(h.released, ['surf-1'])
+})
