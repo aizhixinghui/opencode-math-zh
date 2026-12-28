@@ -12,7 +12,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm run build
+      - run: npm run bundle:katex
       - run: git diff --exit-code -- gui/katex-assets.js
       - run: npm test
       - run: npm pack --dry-run --ignore-scripts

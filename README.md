@@ -69,7 +69,7 @@ $$
 
 ```sh
 npm ci --ignore-scripts
-npm run build
+npm run bundle:katex
 npm test
 npm pack --dry-run
 ```
