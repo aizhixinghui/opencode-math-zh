@@ -2,10 +2,30 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { formula, height, inlineFormulas } from '../gui/formula.js'
+import { formula, height, inlineFormulas, displays } from '../gui/formula.js'
+import { parseDiagram } from '../gui/diagram.js'
 import { page } from '../gui/page.js'
 import assets from '../gui/katex-assets.js'
-import { tangent, sequence, pure } from './examples.mjs'
+import { tangent, sequence, pure, flow, complex } from './examples.mjs'
+
+test('recover standalone multilingual equations, excluding code examples and unfinished blocks', () => {
+  for (const tex of [flow, sequence]) {
+    assert.deepEqual(displays(`\\[\n${tex}\n\\]`), [tex])
+    assert.deepEqual(displays(`$$\n${tex}\n$$`), [tex])
+  }
+  assert.deepEqual(displays(`段落中 \\(${sequence}\\) 与 $中文$`), [])
+  assert.deepEqual(displays('```md\n$$中文$$\n```\n\n$$x+y$$\n\n\\[中文'), [])
+  assert.deepEqual(displays('```latex\n' + flow + '\n```\n\n$$中文$$\n\n$$中文$$'), [flow, '中文'])
+})
+
+test('the native first frame only accepts supported notation', () => {
+  assert.deepEqual(parseDiagram(flow), parseDiagram(tangent))
+  assert.deepEqual(parseDiagram(sequence).parts, ['{bₙ}', '不一定是“K数列”'])
+  assert.equal(parseDiagram(complex), null)
+  assert.equal(parseDiagram(String.raw`\text{斜率}\unknown{x}`), null)
+  assert.equal(parseDiagram(String.raw`\boxed{\text{未完成}`), null)
+  assert.equal(parseDiagram(String.raw`\text{说明}\begin{cases}x\\\sqrt{y}\end{cases}`), null)
+})
 
 test('recognizes display equations and optional wrappers without changing TeX', () => {
   for (const language of ['math', 'latex', 'math-zh']) {

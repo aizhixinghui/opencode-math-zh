@@ -101,4 +101,51 @@ function inlineFormulas(text) {
   return found
 }
 
-module.exports = { formula, escapeHtml, height, inlineFormulas }
+// OpenCode can virtualize a long reply before dispatching its math blocks.
+// Recover standalone displays from the same turn (also when written as \[...\]).
+function displays(text) {
+  const items = []
+  if (!text || !cjk.test(text)) return items
+  let end = '', language = '', body = [], total = 0
+  function add(raw) {
+    const tex = formula(language || 'math', raw)
+    if (!tex || items.includes(tex) || total + tex.length > 16384) return
+    total += tex.length
+    items.push(tex)
+  }
+  for (const line of text.split(/\r?\n/)) {
+    if (items.length >= 32) break
+    const s = line.trim()
+    if (end) {
+      if (language) {
+        if (s.startsWith(end) && s.split(end[0]).join('') === '') {
+          if (language === 'math' || language === 'latex' || language === 'math-zh') add(body.join('\n'))
+          end = language = ''
+        } else body.push(line)
+      } else if (s.endsWith(end)) {
+        body.push(line.trimEnd().slice(0, -2))
+        add(body.join('\n'))
+        end = ''
+      } else if (s) body.push(line)
+      else end = ''
+      continue
+    }
+    if (/^(?:    |\t)/.test(line)) continue
+    const marker = /^(`{3,}|~{3,})\s*([^\s`]*)/.exec(s)
+    if (marker) {
+      end = marker[1]
+      language = marker[2].toLowerCase() || 'code'
+      body = []
+      continue
+    }
+    if (!s.startsWith('$$') && !s.startsWith('\\[')) continue
+    end = s.startsWith('$$') ? '$$' : '\\]'
+    if (s.length >= 4 && s.endsWith(end)) {
+      add(s.slice(2, -2))
+      end = ''
+    } else body = [s.slice(2)]
+  }
+  return items
+}
+
+module.exports = { formula, escapeHtml, height, inlineFormulas, displays }

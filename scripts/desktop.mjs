@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { sequence, pure, tangent } from '../test/examples.mjs'
+import { sequence, pure, tangent, flow } from '../test/examples.mjs'
 
 const contents = process.env.OPENCODE_APP_CONTENTS || '/Applications/OpenCode.app/Contents'
 mkdirSync('.tmp', { recursive: true })
@@ -15,6 +15,17 @@ const data = JSON.parse(readFileSync(resolve(contents, 'Resources/fixture.json')
 const id = data.open
 const history = data.tabs.find(tab => tab !== id && data.messages[tab]?.[1]?.finish === 'stop')
 const [oldQuestion, oldAnswer] = data.messages[history]
+const long = data.tabs.find(tab => tab !== id && tab !== history && data.messages[tab]?.[1]?.type === 'assistant')
+assert.ok(long, 'Expected a third demo session for the long reply regression test')
+const [longQuestion, longAnswer] = data.messages[long]
+longQuestion.text = '如何求公切线？'
+longAnswer.finish = 'stop'
+longAnswer.content = [{ type: 'text', text: [
+  ...Array.from({length: 42}, (_, i) => `第 ${i+1} 步。`),
+  '公切线解题流程', `\\[\n${flow}\n\\]`,
+].join('\n\n') }]
+data.messages[long] = [longQuestion, longAnswer]
+data.sessions.find(s => s.id === long).title = '长回复测试'
 const historyName = '历史消息测试'
 const inline = String.raw`\text{斜率}=k`
 const plain = String.raw`\text{截距}=b`
@@ -36,7 +47,7 @@ answer.content = [{ type: 'text', text: [
 ].join('\n\n') }]
 data.sessions.find(s => s.id === id).title = '中文数学公式'
 data.messages[id] = [question, answer]
-data.tabs = [history, id]
+data.tabs = [long, history, id]
 data.running = []
 data.stream.events = []
 data.requests = Array.isArray(data.requests) ? [] : {}
@@ -47,7 +58,7 @@ async function run() {
   const child = spawn(resolve(contents, 'MacOS/OpenCode'), [
     '--fixture', file, '--plugin-dir', resolve('gui'), '--inspect-socket', 'stdin',
     '--inspect-background', '--theme', 'light',
-  ], { cwd: out, stdio: ['pipe', 'pipe', 'pipe'], timeout: 75000 })
+  ], { cwd: out, stdio: ['pipe', 'pipe', 'pipe'], timeout: 95000 })
   child.stderr.on('data', msg => {
     if (/math-zh|plugin error/i.test(msg)) console.error(String(msg).slice(-500))
   })
@@ -117,6 +128,14 @@ async function run() {
     await select('中文数学公式', '公切线的求法')
     await check('light')
     await checkHistory('history')
+    await select('长回复测试', '公切线解题流程')
+    const longReply = (await rpc('tree')).tree.elements
+    assert.ok(longReply.some(e => e.path.includes('/vblocks/')), 'Expected virtualized Markdown')
+    const rendered = longReply.filter(e => e.key?.startsWith('plugin-embed-wrap-') && e.label === flow)
+    assert.equal(rendered.length, 1, 'Expected the multiline flow in chat without a preview click')
+    assert.ok(!longReply.some(e => e.role === 'button' && e.label === '预览'))
+    await rpc('snap', { path: resolve(out, 'long-reply.png') })
+    console.log('Verified automatic multiline rendering in a long history reply')
     await select('中文数学公式', '公切线的求法')
     await check('dark')
     await checkHistory('history-return')

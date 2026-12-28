@@ -1,5 +1,6 @@
-const { formula, height, inlineFormulas } = require('./formula.js')
+const { formula, height, inlineFormulas, displays } = require('./formula.js')
 const { page } = require('./page.js')
+const { diagram, parseDiagram } = require('./diagram.js')
 
 // Each surface owns a private browser context. Limit memory use without
 // cycling through every formula on each repaint of a long reply.
@@ -24,6 +25,7 @@ function setup(ctx, ui, task) {
   const timeline = ctx.GetService('Timeline')
   const changed = ctx.CreateSignal()
   const entries = []
+  const drawn = new Set()
   let disposed = false
   let blocks, footer, refreshQueued = false
   let turns, turnSession
@@ -163,6 +165,7 @@ function setup(ctx, ui, task) {
   })
 
   ctx.GetService('Sessions').RoutedChanged.Connect(session => {
+    drawn.clear()
     turns = undefined
     if (dialog.IsOpen('details')) dialog.Close()
     releaseDialog()
@@ -184,6 +187,7 @@ function setup(ctx, ui, task) {
     })
   }
   function rebuild() {
+    drawn.clear()
     turns = undefined
     for (const item of entries.slice()) retire(item)
     refresh()
@@ -201,25 +205,33 @@ function setup(ctx, ui, task) {
     entries.length = 0
   })
 
-  function renderMath(view, session, tex) {
+  function renderMath(view, session, tex, slot = 'equation') {
     const dark = view.dark
     const entry = get(tex, session, dark)
     const failed = entry && (entry.error || (entry.id && ['error', 'unavailable', 'closed'].includes(embeds.State(entry.id).status)))
     const show = entry && entry.id && !failed
     const inline = Array.isArray(tex)
     const source = sourceText(tex)
+    const quick = !show && !inline && parseDiagram(tex)
+    if (slot === 'equation' && (show || quick)) {
+      if (drawn.size < 256) drawn.add(tex)
+    }
     const version = `${changed.Version()}:${dark}:${entry && entry.id}:${failed}:${source}`
-    return view.Memo('equation', version, () => ui.col({ w: 'full' }, [
-      ...(inline ? [ui.text('公式预览', { color: 'text-weak', size: 12 })] : []),
-      show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: inline ? source : tex })
-        : ui.text(source, { mono: true, selectable: true, wrap: true }),
-      ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
-        ui.button({ key: 'source', text: failed ? '重试' : show ? '源码' : '预览', size: 'small', variant: 'ghost-muted',
-          onPress: view.Handler(() => show ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
-        ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
-          help: '复制 LaTeX 公式', onPress: view.Handler(() => copy(source)) }),
-      ]),
-    ]))
+    return view.Memo(slot, version, () => {
+      const ready = show || quick
+      const body = show ? ui.embed({ embed: entry.id, w: 'full', h: entry.height, label: inline ? source : tex })
+        : quick ? diagram(ui, quick) : ui.text(source, { mono: true, selectable: true, wrap: true })
+      return ui.col({ w: 'full' }, [
+        ...(inline ? [ui.text('公式预览', { color: 'text-weak', size: 12 })] : []),
+        body,
+        ui.row({ w: 'full', justify: 'end', align: 'center', gap: 4 }, [
+          ui.button({ key: 'source', text: ready ? '源码' : failed ? '重试' : '预览', size: 'small', variant: 'ghost-muted',
+            onPress: view.Handler(() => ready ? dialog.Open('details', { tex }) : preview(tex, dark)) }),
+          ui.button({ key: 'copy', text: '复制公式', size: 'small', variant: 'ghost-muted',
+            help: '复制 LaTeX 公式', onPress: view.Handler(() => copy(source)) }),
+        ]),
+      ])
+    })
   }
 
   blocks = ctx.AddCodeBlock({
@@ -233,8 +245,8 @@ function setup(ctx, ui, task) {
     },
   })
 
-  // Inline spans are drawn as one native paragraph. The message footer is
-  // the nearest supported slot to render them without changing chat history.
+  // Windowed Markdown in Desktop 2.6.7 can skip AddCodeBlock entirely. Match
+  // its displays against what was actually drawn, not what was scheduled.
   timeline.Changed.Connect(() => { turns = undefined })
   footer = ctx.AddSlot({
     id: 'inline', at: 'session.message.footer',
@@ -249,9 +261,16 @@ function setup(ctx, ui, task) {
       }
       const turn = turns.get(props.messageId)
       if (!turn) return null
-      if (!turn.items) turn.items = inlineFormulas(turn.text)
-      if (!turn.items.length) return null
-      return renderMath(view, props.sessionId, turn.items)
+      if (!turn.items) {
+        turn.items = inlineFormulas(turn.text)
+        turn.blocks = displays(turn.text)
+      }
+      const missing = turn.blocks.filter(tex => !drawn.has(tex))
+      const parts = missing.map((tex, i) => renderMath(view, props.sessionId, tex, 'recovered' + i))
+      if (turn.items.length) parts.push(renderMath(view, props.sessionId, turn.items, 'inline'))
+      if (!parts.length) return null
+      if (parts.length === 1) return parts[0]
+      return ui.col({ w: 'full', gap: 8 }, parts)
     },
   })
 }
