@@ -8,7 +8,7 @@
 
 ![安装前：原生退化为源码框](docs/latex_ui_problem.png)
 
-**安装后**（原位高清排版，点击可放大预览）：
+**安装后**（原位高清排版）：
 
 ![安装后：原位高清排版](docs/latex_ui_problem_fixed.png)
 
